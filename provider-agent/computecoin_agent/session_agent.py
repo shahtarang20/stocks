@@ -71,6 +71,12 @@ HEARTBEAT_MAX_FAILURES = 3  # consecutive network failures before the session is
 AUTOSAVE_SECONDS = 300.0  # a running rental saves changed results to the customer's storage this often (host loss costs at most this much)
 MONITOR_SECONDS = 30.0  # how often a rental's disk, heat, owner and miner checks run
 INPUT_URL_REFRESH_SECONDS = 300.0  # presigned download links are minted again after this long
+# A customer's own image can be many gigabytes (a PyTorch or CUDA image is 5 to 10 GB): the first rental on a computer downloads it. The
+# download gets its own long limit (a normal command gets 120 seconds), and the server is told every STARTUP_HEARTBEAT_SECONDS that this
+# computer is still working on the rental, because it ends a starting rental it has not heard about for 5 minutes.
+PULL_TIMEOUT_SECONDS = 1800
+STARTUP_HEARTBEAT_SECONDS = 30.0
+UNLOCK_TIMEOUT_SECONDS = 900  # making a big workspace (many files, checkpoints) readable again after the container stops
 _RAW = serialization.Encoding.Raw
 _RAW_PUB = serialization.PublicFormat.Raw
 
@@ -274,6 +280,10 @@ def build_session_argv(executor: DockerExecutor, claim: dict[str, Any], workdir:
             "-e", "HOME=/workspace", "-e", "TMPDIR=/workspace/.tmp",
             "-e", "COMPUTECOIN_WORKSPACE=/workspace", "-e", "COMPUTECOIN_RESULTS=/workspace/results",
         ]
+        if not int(claim.get("gpu_count") or 0):
+            # A rental that asked for no card must not see one. On a computer whose Docker uses the NVIDIA runtime by default, an image that says
+            # NVIDIA_VISIBLE_DEVICES=all (every nvidia/cuda image does) would otherwise be given every card without asking for it.
+            argv += ["-e", "NVIDIA_VISIBLE_DEVICES=void"]
     if claim.get("mode") == "tcp":
         # Kit session (tcp): the kit's own command is the container's long-running main process, and the app learns
         # the browser-side base path (for apps like Jupyter that must be told their URL prefix). Flags go before the
@@ -308,13 +318,17 @@ def build_attach_argv(claim: dict[str, Any]) -> list[str]:
     return ["docker", "exec", "-it", name, *[str(c) for c in cmd]]
 
 
+def _default_runner(argv: list[str]) -> Any:
+    return subprocess.run(argv, capture_output=True, text=True, timeout=120)
+
+
 class SessionAgent:
     def __init__(
         self,
         api: SessionApi,
         executor: DockerExecutor,
         *,
-        runner: Callable[[list[str]], Any] = lambda argv: subprocess.run(argv, capture_output=True, text=True, timeout=120),
+        runner: Callable[[list[str]], Any] = _default_runner,
         ws_connect: Optional[Callable[[str], Any]] = None,
         endpoint_factory: Optional[Callable[[dict[str, Any]], Endpoint]] = None,
         workdir: str = "/tmp",
@@ -331,6 +345,10 @@ class SessionAgent:
         activity: Any = None,
     ) -> None:
         self.api, self.executor, self._run, self._clock = api, executor, runner, clock
+        # The slow commands (an image download, making a big workspace readable) use the same runner when one was handed in (tests, a
+        # supervisor), and otherwise run with their own long limits instead of the 120 seconds a normal command gets.
+        self._custom_runner = runner is not _default_runner
+        self._stopped_in_startup: set[str] = set()  # rentals the server ended while they were still starting
         self._ws_connect = ws_connect
         # A Windows host's runner takes container rentals and nothing else. `activity` (job_started / job_finished) lets a supervisor
         # count a rental as a running job, so an update or a drain waits for it.
@@ -384,6 +402,41 @@ class SessionAgent:
             self._dirs[sid] = path
         return path
 
+    def _run_slow(self, argv: list[str], timeout: float) -> Any:
+        if self._custom_runner:
+            return self._run(argv)
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+
+    def pull_image(self, claim: dict[str, Any]) -> None:
+        """Download the customer's image BEFORE the container starts, with a long limit. ``docker run`` would pull it too, but inside the
+        120 seconds every other command gets, so a big image (any CUDA or PyTorch image) would fail the first rental on a computer.
+        An image already on this computer is not downloaded again. Raises SessionAgentError (nothing is billed then)."""
+        image = str(claim["image_digest"])
+        have = self._run(["docker", "image", "inspect", "--format", "{{.Id}}", image])
+        if getattr(have, "returncode", 1) == 0:
+            return
+        try:
+            res = self._run_slow(["docker", "pull", image], PULL_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired as exc:
+            raise SessionAgentError(f"the image download took longer than {PULL_TIMEOUT_SECONDS // 60} minutes") from exc
+        if getattr(res, "returncode", 1) != 0:
+            raise SessionAgentError(f"docker pull failed: {(getattr(res, 'stderr', '') or '')[:200]}")
+
+    async def _startup_heartbeat(self, sid: str, done: asyncio.Event) -> None:
+        """While a rental is starting (workspace, input files, image download) tell the server this computer is still on it."""
+        while not done.is_set():
+            try:
+                await asyncio.wait_for(done.wait(), STARTUP_HEARTBEAT_SECONDS)
+                return  # startup finished: the normal heartbeat takes over
+            except asyncio.TimeoutError:
+                pass
+            try:
+                _, data = await asyncio.to_thread(self.api.post, f"/{sid}/heartbeat")
+                if isinstance(data, dict) and data.get("stop"):
+                    self._stopped_in_startup.add(sid)  # the customer or the server ended it while it was starting
+            except Exception:  # noqa: BLE001 - a missed beat is retried at the next one
+                pass
+
     def start_container(self, claim: dict[str, Any]) -> None:
         argv = build_session_argv(self.executor, claim, self._session_dir(claim), self._runs.get(str(claim["id"])))
         if claim.get("network_policy") and (claim["network_policy"] or {}).get("egress"):
@@ -398,7 +451,7 @@ class SessionAgent:
         saved as 0600 (or a folder it made 0700) would otherwise be unreadable to the export and impossible to delete. The container
         user owns those files, so it can change them; this is best effort (an image without ``chmod`` just keeps the old behaviour)."""
         with contextlib.suppress(Exception):
-            self._run(["docker", "exec", container_name(sid), "chmod", "-R", "a+rwX", "/workspace/results" if results_only else "/workspace"])
+            self._run_slow(["docker", "exec", container_name(sid), "chmod", "-R", "a+rwX", "/workspace/results" if results_only else "/workspace"], UNLOCK_TIMEOUT_SECONDS)
 
     def stop_container(self, claim: dict[str, Any]) -> None:
         sid = str(claim["id"])
@@ -667,10 +720,23 @@ class SessionAgent:
         try:
             if self._rentals_only and not rental:
                 raise SessionAgentError("this computer only takes container rentals")
-            if rental:
-                self._interrupt_events[sid] = interrupts.REGISTRY.register(sid)  # `computecoin-agent pause` stops rentals too
-                await asyncio.to_thread(self.prepare_rental, claim)
-            await asyncio.to_thread(self.start_container, claim)
+            startup_beat: Optional[asyncio.Task] = None
+            startup_done = asyncio.Event()
+            try:
+                if rental:
+                    self._interrupt_events[sid] = interrupts.REGISTRY.register(sid)  # `computecoin-agent pause` stops rentals too
+                    startup_beat = asyncio.create_task(self._startup_heartbeat(sid, startup_done))
+                    await asyncio.to_thread(self.prepare_rental, claim)
+                    await asyncio.to_thread(self.pull_image, claim)
+                    if sid in self._stopped_in_startup:
+                        raise SessionAgentError("the rental was stopped while it was starting")
+                await asyncio.to_thread(self.start_container, claim)
+            finally:
+                startup_done.set()
+                if startup_beat is not None:
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await startup_beat
+                self._stopped_in_startup.discard(sid)
             started = True
             self._tell_activity("job_started", sid)
             await asyncio.to_thread(self.api.post, f"/{sid}/started")
